@@ -37,7 +37,7 @@ def compute_naive_policy_gradient_loss(
     raw_rewards_or_advantages: torch.Tensor, 
     policy_log_probs: torch.Tensor
 ) -> torch.Tensor:
-    return - raw_rewards_or_advantages * policy_log_probs
+    return - raw_rewards_or_advantages.unsqueeze(-1) * policy_log_probs
 
 
 def compute_grp_clip_loss(
@@ -48,8 +48,8 @@ def compute_grp_clip_loss(
 ) -> tuple[torch.Tensor, dict[str, torch.Tensor]]:
     ratio = torch.exp(policy_log_probs  - old_log_probs)
     clipped_ratio = torch.clip(ratio, min = 1-cliprange, max = 1+cliprange)
-    unclipped_loss = ratio * advantages
-    clipped_loss = clipped_ratio * advantages
+    unclipped_loss = ratio * advantages.unsqueeze(-1)
+    clipped_loss = clipped_ratio * advantages.unsqueeze(-1)
     loss = -torch.minimum(unclipped_loss, clipped_loss)
     return loss, {}
 

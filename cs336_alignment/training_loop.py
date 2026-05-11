@@ -1,5 +1,5 @@
-from grpo_helpers import compute_group_normalized_rewards, compute_grp_clip_loss, compute_naive_policy_gradient_loss, compute_policy_gradient_loss, grpo_microbatch_train_step
-from sft_helpers import get_response_log_probs, tokenize_prompt_and_output
+from cs336_alignment.grpo_helpers import compute_group_normalized_rewards, compute_grp_clip_loss, compute_naive_policy_gradient_loss, compute_policy_gradient_loss, grpo_microbatch_train_step
+from cs336_alignment.sft_helpers import get_response_log_probs, tokenize_prompt_and_output
 from typing import Literal, Callable
 import random
 import torch
