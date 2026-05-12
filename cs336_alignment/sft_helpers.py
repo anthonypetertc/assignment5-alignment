@@ -11,21 +11,29 @@ from torch.nn.functional import log_softmax
 logger = logging.getLogger(__name__)
 
 def tokenize_prompt_and_output(prompt_strs, output_strs, tokenizer):
+    # Batch-encode prompts and outputs in two calls instead of 2*N individual
+    # calls, which avoids Python-loop overhead for large rollout batches.
+    prompt_ids_list = tokenizer(
+        list(prompt_strs), add_special_tokens=True
+    )["input_ids"]
+    output_ids_list = tokenizer(
+        list(output_strs), add_special_tokens=False
+    )["input_ids"]
+
     tokenized_values = []
     masks = []
-    for prompt, output in zip(prompt_strs, output_strs):
-        tokenized_prompt = tokenizer.encode(prompt)
-        tokenized_output = tokenizer.encode(output)
-        tokenized_values.append(torch.tensor(tokenized_prompt + tokenized_output))
-        mask = torch.arange(len(tokenized_prompt) + len(tokenized_output)) >= len(tokenized_prompt)
+    for p_ids, o_ids in zip(prompt_ids_list, output_ids_list):
+        combined = torch.tensor(p_ids + o_ids, dtype=torch.long)
+        tokenized_values.append(combined)
+        mask = torch.arange(len(p_ids) + len(o_ids)) >= len(p_ids)
         masks.append(mask)
-    
-    padded_values = pad_sequence(tokenized_values, batch_first = True, padding_value = tokenizer.pad_token_id)
-    padded_masks = pad_sequence(masks, batch_first = True, padding_value = False)
+
+    padded_values = pad_sequence(tokenized_values, batch_first=True, padding_value=tokenizer.pad_token_id)
+    padded_masks = pad_sequence(masks, batch_first=True, padding_value=False)
     return {
         "input_ids": padded_values[:, :-1],
         "labels": padded_values[:, 1:],
-        "response_mask": padded_masks[:, 1:]
+        "response_mask": padded_masks[:, 1:],
     }
 
 

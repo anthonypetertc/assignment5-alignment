@@ -2,6 +2,8 @@ import torch
 import numpy as np
 from typing import Literal
 
+from cs336_alignment.sft_helpers import masked_normalize
+
 
 def compute_group_normalized_rewards(
     reward_fn,
@@ -11,26 +13,38 @@ def compute_group_normalized_rewards(
     advantage_eps,
     normalize_by_std
 ):
-
     advantages = []
     raw_scores = []
+    # Cache full reward dicts so the caller never needs to re-invoke reward_fn.
+    all_reward_dicts: list[dict] = []
+
     for i in range(int(len(rollout_responses) / group_size)):
         group_rewards = []
-        for resp, ground_truth in zip(rollout_responses[i * group_size : (i+1) * group_size], repeated_ground_truths[i * group_size: (i+1) * group_size ]):
-            reward = reward_fn(resp, ground_truth)
-            group_rewards.append(reward["reward"])
+        for resp, ground_truth in zip(
+            rollout_responses[i * group_size : (i + 1) * group_size],
+            repeated_ground_truths[i * group_size : (i + 1) * group_size],
+        ):
+            reward_dict = reward_fn(resp, ground_truth)
+            all_reward_dicts.append(reward_dict)
+            group_rewards.append(reward_dict["reward"])
 
-        raw_scores.extend(list(group_rewards))
+        raw_scores.extend(group_rewards)
         group_mean = np.mean(group_rewards)
         group_std = np.std(group_rewards, ddof=1)
         group_rewards = [(rew - group_mean) for rew in group_rewards]
         if normalize_by_std:
             group_rewards = [rew / (group_std + advantage_eps) for rew in group_rewards]
-        advantages.extend(list(group_rewards))
-    
+        advantages.extend(group_rewards)
+
     advantages = torch.tensor(advantages)
     raw_scores = torch.tensor(raw_scores)
-    return advantages, raw_scores, {}
+
+    # Aggregate per-key means from the cached dicts so callers can read
+    # format_reward / answer_reward without paying for a second reward_fn pass.
+    keys = all_reward_dicts[0].keys() if all_reward_dicts else []
+    aggregated = {k: float(np.mean([d[k] for d in all_reward_dicts])) for k in keys}
+
+    return advantages, raw_scores, aggregated
 
 
 def compute_naive_policy_gradient_loss(
@@ -100,6 +114,7 @@ def grpo_microbatch_train_step(
     advantages: torch.Tensor | None = None,
     old_log_probs: torch.Tensor | None = None,
     cliprange: float | None = None,
+    length_normalize: bool = True,
 ) -> tuple[torch.Tensor, dict[str, torch.Tensor]]:
     loss, _ = compute_policy_gradient_loss(
         policy_log_probs,
@@ -109,6 +124,17 @@ def grpo_microbatch_train_step(
         old_log_probs,
         cliprange
     )
-    scaled_loss = masked_mean(loss, response_mask) / gradient_accumulation_steps
+    if length_normalize:
+        # Divide by total response tokens: each token contributes equally
+        # regardless of which sequence it came from.
+        scaled_loss = masked_mean(loss, response_mask) / gradient_accumulation_steps
+    else:
+        # Divide by number of sequences: each sequence contributes its total
+        # token loss, so longer sequences have proportionally larger gradients.
+        micro_batch_size = response_mask.shape[0]
+        scaled_loss = masked_normalize(
+            loss, response_mask,
+            normalize_constant=gradient_accumulation_steps * micro_batch_size,
+        )
     scaled_loss.backward()
     return scaled_loss, {"loss": loss.mean().item(), "effective_size": torch.sum(response_mask).item()}

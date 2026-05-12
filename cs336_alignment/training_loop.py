@@ -1,6 +1,6 @@
 from cs336_alignment.grpo_helpers import compute_group_normalized_rewards, compute_grp_clip_loss, compute_naive_policy_gradient_loss, compute_policy_gradient_loss, grpo_microbatch_train_step
 from cs336_alignment.sft_helpers import get_response_log_probs, tokenize_prompt_and_output
-from typing import Literal, Callable
+from typing import Callable, Literal
 import random
 import torch
 from torch.nn.utils import clip_grad_norm_
@@ -109,10 +109,12 @@ def train_model(
         "grpo_clip",
     ] = "reinforce_with_baseline",
     use_std_normalization: bool = True,
+    length_normalize: bool = True,
     eval_every: int = 10,
     eval_output_dir: str = "eval_outputs",
     grad_clip: float = 1.0,
     seed: int = 42,
+    eval_callback: Callable[[int, dict[str, float]], None] | None = None,
 ):
     assert train_batch_size % gradient_accumulation_steps == 0, (
         "train_batch_size must be divisible by gradient_accumulation_steps"
@@ -155,7 +157,6 @@ def train_model(
 
     rng = random.Random(seed)
     train_step = 0
-    eval_step = 0
 
     os.makedirs(eval_output_dir, exist_ok=True)
 
@@ -194,7 +195,7 @@ def train_model(
         # -------------------------------------------------------------------
         # Step 3: compute rewards and advantages
         # -------------------------------------------------------------------
-        advantages, raw_scores, _ = compute_group_normalized_rewards(
+        advantages, raw_scores, reward_aggregated = compute_group_normalized_rewards(
             reward_fn,
             responses,
             repeated_ground_truths,
@@ -205,15 +206,10 @@ def train_model(
         advantages = advantages.to(device)
         raw_scores = raw_scores.to(device)
 
-        mean_reward = raw_scores.mean().item()
-        mean_format_reward = mean(
-            reward_fn(resp, gt).get("format_reward", 0.0)
-            for resp, gt in zip(responses, repeated_ground_truths)
-        )
-        mean_answer_reward = mean(
-            reward_fn(resp, gt).get("answer_reward", 0.0)
-            for resp, gt in zip(responses, repeated_ground_truths)
-        )
+        # Use pre-computed means — no second/third pass through reward_fn.
+        mean_reward = reward_aggregated.get("reward", raw_scores.mean().item())
+        mean_format_reward = reward_aggregated.get("format_reward", 0.0)
+        mean_answer_reward = reward_aggregated.get("answer_reward", 0.0)
 
         # -------------------------------------------------------------------
         # Step 4: inner training loop (epochs_per_rollout_batch passes)
@@ -241,6 +237,7 @@ def train_model(
                     advantages=advantages[s:e],
                     old_log_probs=old_log_probs_full[s:e],
                     cliprange=cliprange,
+                    length_normalize=length_normalize,
                 )
 
                 is_last_microbatch = (j + 1) % gradient_accumulation_steps == 0
@@ -272,6 +269,7 @@ def train_model(
                         "train/advantage_mean": advantages.mean().item(),
                         "train/advantage_std": advantages.std().item(),
                         "train_step": train_step,
+                        "grpo_step": i,
                     }
                     if clip_fraction is not None:
                         log_dict["train/clip_fraction"] = clip_fraction.item()
@@ -284,10 +282,10 @@ def train_model(
                     train_step += 1
 
         # -------------------------------------------------------------------
-        # Step 5: periodic validation evaluation
+        # Step 5: periodic validation evaluation (once per rollout)
         # -------------------------------------------------------------------
         if (i + 1) % eval_every == 0:
-            output_path = os.path.join(eval_output_dir, f"eval_step_{eval_step}.jsonl")
+            output_path = os.path.join(eval_output_dir, f"eval_grpo_step_{i + 1}.jsonl")
             aggregated = evaluate_vllm(
                 vllm_model=llm,
                 reward_fn=reward_fn,
@@ -300,9 +298,15 @@ def train_model(
                 "eval/reward": aggregated.get("reward", 0.0),
                 "eval/format_reward": aggregated.get("format_reward", 0.0),
                 "eval/answer_reward": aggregated.get("answer_reward", 0.0),
-                "eval_step": eval_step,
+                "grpo_step": i + 1,
             })
-            eval_step += 1
+
+            # Notify the caller (e.g. an Optuna trial) of the latest eval
+            # metrics.  The callback may raise optuna.TrialPruned() to abort
+            # the run early; that exception is intentionally allowed to
+            # propagate out of train_model.
+            if eval_callback is not None:
+                eval_callback(i + 1, aggregated)
 
     return policy
 
